@@ -10,8 +10,9 @@ usage() {
 Usage: ./stalzone <command>
 
   install [--artifacts FILE.tar.gz] [--no-launcher]
-                                      download Wine, install our files, create the prefix,
-                                      run the official EXBO installer (skip it with --no-launcher)
+                                      download Wine and our prebuilt files (or use FILE from
+                                      build/package.sh), create the prefix, run the official
+                                      EXBO installer (skip it with --no-launcher)
   play                                start the EXBO launcher (then choose Play -> OpenGL)
   close-launcher                      close the launcher while the game keeps running (saves CPU)
   stop                                stop every Windows process of this install
@@ -167,10 +168,9 @@ cmd_install() {
   mkdir -p "$STALZONE_HOME" "$LOG_DIR"
   install_runner
   if [[ -z "$artifacts" ]]; then
-    [[ -n "$ARTIFACTS_URL" ]] || die "pass --artifacts FILE.tar.gz (from GitHub Releases or build/package.sh)"
     mkdir -p "$DOWNLOADS"
     artifacts="$DOWNLOADS/${ARTIFACTS_URL:t}"
-    fetch "$ARTIFACTS_URL" "$artifacts"
+    fetch "$ARTIFACTS_URL" "$artifacts" "$ARTIFACTS_SHA256"
   fi
   install_artifacts "${artifacts:A}"
   install_prefix

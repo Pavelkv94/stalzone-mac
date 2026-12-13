@@ -28,9 +28,9 @@ SIKARUGIR_ENGINE_SHA256="203f9e9fd6c2cc77e6525d798a434ced326145db34a356355e05659
 # so it is not pinned by hash.
 EXBO_INSTALLER_URL="${EXBO_INSTALLER_URL:-https://stalzone.net/EXBO_Setup_ru.exe}"
 
-# Where `stalzone install` gets our prebuilt files when no --artifacts is given.
-# Set after the first GitHub release is published.
-ARTIFACTS_URL="${STALZONE_ARTIFACTS_URL:-}"
+# Our prebuilt files (GitHub release), used by `stalzone install` when no --artifacts is given.
+ARTIFACTS_URL="https://github.com/Pavelkv94/stalzone-mac/releases/download/v0.1.0/stalzone-mac-artifacts-0.1.0.tar.gz"
+ARTIFACTS_SHA256="683f9692f510988b6abc97b634bd6bd3253d43c33b313eebb8ccc38a8b82820e"
 
 say()  { print -r -- "==> $*"; }
 warn() { print -r -- "warning: $*" >&2; }

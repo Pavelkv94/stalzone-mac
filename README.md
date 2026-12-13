@@ -39,16 +39,16 @@ Known issues:
 ```bash
 git clone https://github.com/Pavelkv94/stalzone-mac.git
 cd stalzone-mac
-./stalzone install --artifacts ~/Downloads/stalzone-mac-artifacts-<version>.tar.gz
+./stalzone install
 ```
 
-Get the artifacts archive from the [Releases](../../releases) page, or build it yourself
-([docs/BUILD.md](docs/BUILD.md)).
+`install` downloads our prebuilt files from [Releases](../../releases) and checks their SHA-256.
+To use files you built yourself ([docs/BUILD.md](docs/BUILD.md)): `./stalzone install --artifacts dist/stalzone-mac-artifacts-<version>.tar.gz`.
 
 `install` does the following, all inside `~/Games/stalzone-mac` (change with `STALZONE_HOME=...`):
 1. Downloads the [Sikarugir](https://github.com/Sikarugir-App) wrapper and its Wine engine built from
    CodeWeavers' open-source CrossOver 24.0.7 code, and checks their SHA-256.
-2. Installs our builds: two patched Wine files, Mesa for Windows (OpenGL on Vulkan) and the
+2. Downloads and installs our builds: two patched Wine files, Mesa for Windows (OpenGL on Vulkan) and the
    KosmicKrisp Vulkan driver.
 3. Creates a Wine prefix and sets the graphics options in its registry.
 4. Downloads the official EXBO installer from stalzone.net and starts it. Finish it in its window.

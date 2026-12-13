@@ -39,16 +39,16 @@ Windows-среду вокруг них. В свой аккаунт ты вход
 ```bash
 git clone https://github.com/Pavelkv94/stalzone-mac.git
 cd stalzone-mac
-./stalzone install --artifacts ~/Downloads/stalzone-mac-artifacts-<версия>.tar.gz
+./stalzone install
 ```
 
-Архив с готовыми сборками лежит на странице [Releases](../../releases). Его можно собрать и самому:
-[docs/BUILD.md](docs/BUILD.md).
+`install` скачивает наши готовые сборки со страницы [Releases](../../releases) и проверяет их SHA-256.
+Если ты собрал их сам ([docs/BUILD.md](docs/BUILD.md)): `./stalzone install --artifacts dist/stalzone-mac-artifacts-<версия>.tar.gz`.
 
 Команда `install` делает всё в папке `~/Games/stalzone-mac` (другую папку можно задать через `STALZONE_HOME=...`):
 1. Скачивает обёртку [Sikarugir](https://github.com/Sikarugir-App) и её движок Wine, собранный из
    открытого кода CrossOver 24.0.7 от CodeWeavers, и проверяет их SHA-256.
-2. Ставит наши сборки: два исправленных файла Wine, Mesa для Windows (OpenGL поверх Vulkan) и
+2. Скачивает и ставит наши сборки: два исправленных файла Wine, Mesa для Windows (OpenGL поверх Vulkan) и
    Vulkan-драйвер KosmicKrisp.
 3. Создаёт префикс Wine и записывает в его реестр настройки графики.
 4. Скачивает официальный установщик EXBO с stalzone.net и запускает его. Заверши установку в его окне.
