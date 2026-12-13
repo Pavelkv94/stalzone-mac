@@ -1,0 +1,216 @@
+--- kk_cmd_buffer.c
++++ kk_cmd_buffer.c
+@@ -29,6 +29,7 @@
+ #include "vk_device.h"
+ #include "vk_format.h"
+ #include "vk_pipeline_layout.h"
++#include "query-pages.h"
+ 
+ static void
+ kk_descriptor_state_fini(struct kk_cmd_buffer *cmd,
+@@ -47,6 +48,8 @@
+ {
+    struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
+ 
++   paged_cmd(cmd)->active_oq = NULL;
++   paged_cmd(cmd)->bound_oq = NULL;
+    kk_cmd_release_dynamic_ds_state(cmd);
+    kk_descriptor_state_fini(cmd, &cmd->state.gfx.descriptors);
+    kk_descriptor_state_fini(cmd, &cmd->state.cs.descriptors);
+@@ -158,7 +161,7 @@
+    struct kk_cmd_buffer *cmd;
+    VkResult result;
+ 
+-   cmd = vk_zalloc(&pool->vk.alloc, sizeof(*cmd), 8,
++   cmd = vk_zalloc(&pool->vk.alloc, sizeof(struct paged_cmd), 8,
+                    VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (cmd == NULL)
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+@@ -369,6 +372,12 @@
+ 
+    /* Ensure no other active encoder, aka compute */
+    cs_end(cmd);
++
++   struct paged_cmd *pages = paged_cmd(cmd);
++   pages->bound_oq = pages->active_oq ? pages->active_oq :
++                     kk_cmd_buffer_device(cmd)->occlusion_queries.bo;
++   mtl_render_pass_descriptor_set_visibility_buffer(
++      state->render_pass_descriptor, pages->bound_oq->map);
+ 
+    cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
+       cmd->metal.cmd_buf, state->render_pass_descriptor);
+--- kk_query_pool.c
++++ kk_query_pool.c
+@@ -21,6 +21,8 @@
+ 
+ #include "kosmickrisp/bridge/mtl_bridge.h"
+ #include "kosmickrisp/bridge/vk_to_mtl_map.h"
++#include "query-pages.h"
++#include <stdio.h>
+ 
+ struct kk_query_report {
+    uint64_t value;
+@@ -218,6 +220,15 @@
+    return pool->vk.query_type == VK_QUERY_TYPE_TIMESTAMP;
+ }
+ 
++static struct kk_bo *
++query_results_bo(struct kk_device *dev, struct kk_query_pool *pool)
++{
++   if (!kk_pool_is_oq(pool))
++      return pool->bo;
++   struct kk_bo *extra = paged_pool(pool)->overflow;
++   return extra ? extra : dev->occlusion_queries.bo;
++}
++
+ static uint32_t
+ kk_query_report_index(struct kk_query_pool *pool, uint32_t query)
+ {
+@@ -232,7 +243,7 @@
+                      uint32_t query)
+ {
+    struct kk_bo *bo =
+-      kk_pool_is_oq(pool) ? dev->occlusion_queries.bo : pool->bo;
++      query_results_bo(dev, pool);
+ 
+    uint32_t index = kk_query_report_index(pool, query);
+    return bo->gpu + pool->query_start + (index * sizeof(uint64_t));
+@@ -250,7 +261,7 @@
+                     uint32_t query)
+ {
+    struct kk_bo *bo =
+-      kk_pool_is_oq(pool) ? dev->occlusion_queries.bo : pool->bo;
++      query_results_bo(dev, pool);
+ 
+    uint64_t *queries = (uint64_t *)(bo->cpu + pool->query_start);
+    uint32_t index = kk_query_report_index(pool, query);
+@@ -294,10 +305,11 @@
+    VkResult result = VK_SUCCESS;
+ 
+    pool =
+-      vk_query_pool_create(&dev->vk, pCreateInfo, pAllocator, sizeof(*pool));
++      vk_query_pool_create(&dev->vk, pCreateInfo, pAllocator, sizeof(struct paged_pool));
+    if (!pool)
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
++   paged_pool(pool)->overflow = NULL;
+    /* VUID-VkQueryPoolCreateInfo-queryCount-02763: queryCount must be greater
+     * than 0 */
+    assert(pool->vk.query_count > 0);
+@@ -336,21 +348,40 @@
+    if (kk_pool_is_oq(pool)) {
+       uint16_t *remap_index = kk_pool_index_ptr(pool);
+ 
+-      for (unsigned i = 0; i < pool->vk.query_count; ++i) {
+-         uint64_t zero = 0;
++      struct kk_query_table *table = &dev->occlusion_queries;
++      const uint32_t count = pool->vk.query_count;
++      simple_mtx_lock(&table->mutex);
++      bool fits = count <= table->max_alloc - table->next_query + table->free_count;
++      simple_mtx_unlock(&table->mutex);
++      while (fits && pool->oq.queries < count) {
+          unsigned index;
+-
+-         VkResult result =
+-            kk_query_table_add(dev, &dev->occlusion_queries, zero, &index);
+-
+-         if (result != VK_SUCCESS) {
+-            kk_DestroyQueryPool(device, kk_query_pool_to_handle(pool),
+-                                pAllocator);
++         if (kk_query_table_add(dev, table, 0, &index) != VK_SUCCESS)
++            break;
++         remap_index[pool->oq.queries++] = index;
++      }
++      if (pool->oq.queries < count) {
++         /* A render encoder can address one visibility buffer. Keep each
++          * pool on one page, even when allocation raced another thread. */
++         while (pool->oq.queries)
++            kk_query_table_remove(dev, table, remap_index[--pool->oq.queries]);
++         if (count > KK_MAX_OCCLUSION_QUERIES) {
++            kk_DestroyQueryPool(device, kk_query_pool_to_handle(pool), pAllocator);
+             return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+          }
+-
+-         /* We increment as we go so we can clean up properly if we run out */
+-         remap_index[pool->oq.queries++] = index;
++         struct kk_bo *extra = NULL;
++         result = kk_alloc_bo(dev, &dev->vk.base, count * sizeof(uint64_t), 256, &extra);
++         if (result != VK_SUCCESS) {
++            kk_DestroyQueryPool(device, kk_query_pool_to_handle(pool), pAllocator);
++            return result;
++         }
++         paged_pool(pool)->overflow = extra;
++         memset(extra->cpu, 0, count * sizeof(uint64_t));
++         for (unsigned i = 0; i < count; ++i)
++            remap_index[i] = i;
++         static unsigned allocations;
++         unsigned n = __atomic_add_fetch(&allocations, 1, __ATOMIC_RELAXED);
++         if ((n & (n - 1)) == 0)
++            fprintf(stderr, "KK-OQ extra_pools_total=%u slots=%u\n", n, count);
+       }
+    } else if (kk_pool_is_ts(pool) && pdev->settings.gpu_capture_enabled) {
+       mesa_logw(
+@@ -375,14 +406,17 @@
+    if (!pool)
+       return;
+ 
+-   if (kk_pool_is_oq(pool)) {
++   if (kk_pool_is_oq(pool) && pool->oq.queries) {
+       uint16_t *remap_index = kk_pool_index_ptr(pool);
+       for (unsigned i = 0; i < pool->oq.queries; ++i) {
+          kk_query_table_remove(dev, &dev->occlusion_queries, remap_index[i]);
+       }
+    }
+ 
+-   kk_destroy_bo(dev, pool->bo);
++   if (paged_pool(pool)->overflow)
++      kk_destroy_bo(dev, paged_pool(pool)->overflow);
++   if (pool->bo)
++      kk_destroy_bo(dev, pool->bo);
+ 
+    vk_query_pool_destroy(&dev->vk, pAllocator, &pool->vk);
+ }
+@@ -404,7 +438,7 @@
+ {
+    struct kk_device *dev = kk_cmd_buffer_device(cmd);
+    struct kk_bo *results_bo =
+-      kk_pool_is_oq(pool) ? dev->occlusion_queries.bo : pool->bo;
++      query_results_bo(dev, pool);
+ 
+    struct libkk_reset_query_args info = {
+       .availability = kk_pool_is_ts(pool) ? 0u : pool->bo->gpu,
+@@ -746,6 +780,17 @@
+       return;
+    }
+ 
++   struct paged_cmd *pages = paged_cmd(cmd);
++   pages->active_oq = query_results_bo(dev, pool);
++   if (cmd->metal.render && pages->bound_oq != pages->active_oq) {
++      /* Use KK's normal attachment-preserving encoder restart. */
++      kk_apply_attachment_store_ops(cmd, true);
++      mtl_barrier_after_stages(cmd->metal.render, MTL_STAGE_FRAGMENT,
++                               MTL_STAGE_FRAGMENT, MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
++      cs_end(cmd);
++      cs_start_render(cmd);
++   }
++
+    cmd->state.gfx.occlusion.mode = flags & VK_QUERY_CONTROL_PRECISE_BIT
+                                       ? MTL_VISIBILITY_RESULT_MODE_COUNTING
+                                       : MTL_VISIBILITY_RESULT_MODE_BOOLEAN;
+@@ -775,6 +820,7 @@
+       }
+       memset(stats, 0, sizeof(*stats));
+    } else {
++      paged_cmd(cmd)->active_oq = NULL;
+       cmd->state.gfx.occlusion.mode = MTL_VISIBILITY_RESULT_MODE_DISABLED;
+       cmd->state.gfx.dirty |= KK_DIRTY_OCCLUSION;
+    }
+@@ -935,7 +981,7 @@
+          MTL_STAGE_DISPATCH, MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+ 
+    struct kk_bo *results_bo =
+-      kk_pool_is_oq(pool) ? dev->occlusion_queries.bo : pool->bo;
++      query_results_bo(dev, pool);
+ 
+    struct libkk_copy_queries_args args = {
+       .availability = kk_pool_is_ts(pool) ? 0u : pool->bo->gpu,

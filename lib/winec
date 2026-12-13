@@ -1,0 +1,24 @@
+#!/bin/zsh
+# winec: run Wine with a CLEAN environment.
+#
+# The EXBO launcher writes its whole process environment into its log file. If Wine inherited
+# your shell environment, any API keys or tokens in it would end up in that log. So Windows
+# programs here only ever see the variables listed below.
+#
+#   winec <wine arguments...>
+#   WINEC_TOOL=wineserver winec -k     run another binary from the Wine bin directory
+#   WINEC_ENV="NAME=value ..."         extra variables (used by `stalzone play`)
+source "${0:A:h}/env.sh"
+[[ -x "$WINE_BIN/wine" ]] || die "Wine is not installed in $RUNNER (run: stalzone install)"
+tool="${WINEC_TOOL:-wine}"
+[[ "$tool" != */* ]] && tool="$WINE_BIN/$tool"
+extra=()
+[[ -n "${WINEC_ENV:-}" ]] && extra=(${=WINEC_ENV})
+exec env -i HOME="$HOME" USER="$USER" LOGNAME="$LOGNAME" SHELL=/bin/zsh \
+  PATH="/usr/bin:/bin:/usr/sbin:/sbin" \
+  TMPDIR="${TMPDIR:-/tmp}" LANG="${LANG:-en_US.UTF-8}" \
+  WINEPREFIX="$WINEPREFIX" \
+  WINEDEBUG="${WINEDEBUG:--all}" \
+  DYLD_FALLBACK_LIBRARY_PATH="$FRAMEWORKS:/usr/lib" \
+  "${extra[@]}" \
+  "$tool" "$@"

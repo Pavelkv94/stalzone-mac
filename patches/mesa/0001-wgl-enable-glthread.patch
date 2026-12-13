@@ -1,0 +1,186 @@
+diff --git a/src/gallium/frontends/wgl/stw_context.c b/src/gallium/frontends/wgl/stw_context.c
+index f0f543c..0e40777 100644
+--- a/src/gallium/frontends/wgl/stw_context.c
++++ b/src/gallium/frontends/wgl/stw_context.c
+@@ -52,6 +52,10 @@
+ #include "stw_tls.h"
+ 
+ #include "main/context.h"
++#include "main/glthread.h"
++#include "util/u_cpu_detect.h"
++#include "util/u_debug.h"
++#include "util/os_misc.h"
+ 
+ struct stw_context *
+ stw_current_context(void)
+@@ -93,6 +97,24 @@ DrvCopyContext(DHGLRC dhrcSource, DHGLRC dhrcDest, UINT fuMask)
+ }
+ 
+ 
++/* STALZONE: Mesa 26.3.1 enables glthread only in the DRI frontend; WGL never called
++ * _mesa_glthread_init. Opt-in here: mesa_glthread=true (env) or the driconf option
++ * mesa_glthread_app_profile=1. Default stays off, as in upstream 26.3.1 WGL.
++ */
++static bool
++stw_glthread_wanted(void)
++{
++   bool enable = false;
++   int app = driQueryOptioni(&stw_dev->option_cache, "mesa_glthread_app_profile");
++   if (app != -1)
++      enable = app == 1;
++   if (os_get_option("mesa_glthread"))
++      enable = debug_get_bool_option("mesa_glthread", false);
++   if (util_get_cpu_caps()->nr_cpus < 2)
++      enable = false;
++   return enable;
++}
++
+ BOOL APIENTRY
+ DrvShareLists(DHGLRC dhglrc1, DHGLRC dhglrc2)
+ {
+@@ -109,6 +131,8 @@ DrvShareLists(DHGLRC dhglrc1, DHGLRC dhglrc2)
+    ctx2 = stw_lookup_context_locked( dhglrc2 );
+ 
+    if (ctx1 && ctx2) {
++      _mesa_glthread_finish(ctx1->st->ctx);
++      _mesa_glthread_finish(ctx2->st->ctx);
+       ret = _mesa_share_state(ctx2->st->ctx, ctx1->st->ctx);
+       ctx1->shared = true;
+       ctx2->shared = true;
+@@ -257,6 +281,14 @@ stw_create_context_attribs(HDC hdc, INT iLayerPlane, struct stw_context *shareCt
+                             st_context_invalidate_state);
+    }
+ 
++   /* Do this last. */
++   if (stw_glthread_wanted()) {
++      _mesa_glthread_init(ctx->st->ctx);
++      if (debug_get_bool_option("STW_GLTHREAD_DEBUG", false))
++         fprintf(stderr, "stw: glthread %s\n",
++                 ctx->st->ctx->GLThread.enabled ? "enabled" : "requested, but init failed");
++   }
++
+    return ctx;
+ 
+ no_st_ctx:
+@@ -299,6 +331,8 @@ stw_create_context_handle(struct stw_context *ctx, DHGLRC handle)
+ void
+ stw_destroy_context(struct stw_context *ctx)
+ {
++   _mesa_glthread_finish(ctx->st->ctx);
++
+    if (ctx->hud) {
+       hud_destroy(ctx->hud, NULL);
+    }
+@@ -326,8 +360,10 @@ DrvDeleteContext(DHGLRC dhglrc)
+       struct stw_context *curctx = stw_current_context();
+ 
+       /* Unbind current if deleting current context. */
+-      if (curctx == ctx)
++      if (curctx == ctx) {
++         _mesa_glthread_finish(ctx->st->ctx);
+          st_api_make_current(NULL, NULL, NULL);
++      }
+ 
+       stw_destroy_context(ctx);
+       ret = true;
+@@ -443,6 +479,8 @@ stw_make_current(struct stw_framebuffer *fb, struct stw_framebuffer *fbRead, str
+             return true;
+          }
+       } else {
++         _mesa_glthread_finish(old_ctx->st->ctx);
++
+          if (old_ctx->shared ||
+             /* Using a winsys framebuffer effectively means that there's sharing since another
+              * context might end up using the same resources. */
+@@ -467,6 +505,8 @@ stw_make_current(struct stw_framebuffer *fb, struct stw_framebuffer *fbRead, str
+    }
+ 
+    if (ctx) {
++      _mesa_glthread_finish(ctx->st->ctx);
++
+       if (ctx->pfi && fb && fb->pfi != ctx->pfi) {
+          SetLastError(ERROR_INVALID_PIXEL_FORMAT);
+          goto fail;
+diff --git a/src/gallium/frontends/wgl/stw_device.c b/src/gallium/frontends/wgl/stw_device.c
+index 26cbea2..43e406a 100644
+--- a/src/gallium/frontends/wgl/stw_device.c
++++ b/src/gallium/frontends/wgl/stw_device.c
+@@ -45,6 +45,8 @@
+ #include "stw_tls.h"
+ #include "stw_framebuffer.h"
+ #include "stw_st.h"
++#include "stw_context.h"
++#include "hud/hud_context.h"
+ 
+ 
+ struct stw_device *stw_dev = NULL;
+@@ -70,6 +72,16 @@ get_refresh_rate(void)
+ #endif /* _GAMING_XBOX */
+ }
+ 
++/* glthread calls this from its worker thread; 26.3.1 WGL left it NULL (only DRI set it). */
++static void
++stw_set_background_context(struct st_context *st, struct util_queue_monitoring *queue_info)
++{
++   struct stw_context *ctx = (struct stw_context *)st->frontend_context;
++
++   if (ctx && ctx->hud)
++      hud_add_queue_for_monitoring(ctx->hud, queue_info);
++}
++
+ static bool
+ init_screen(const struct stw_winsys *stw_winsys, HDC hdc)
+ {
+@@ -148,6 +160,7 @@ stw_init(const struct stw_winsys *stw_winsys)
+     * resized unless we check on glViewport.
+     */
+    stw_dev->fscreen->broken_invalidate = true;
++   stw_dev->fscreen->set_background_context = stw_set_background_context;
+ 
+    InitializeCriticalSection(&stw_dev->screen_mutex);
+    InitializeCriticalSection(&stw_dev->ctx_mutex);
+diff --git a/src/gallium/frontends/wgl/stw_framebuffer.c b/src/gallium/frontends/wgl/stw_framebuffer.c
+index 79f4705..ff8fa08 100644
+--- a/src/gallium/frontends/wgl/stw_framebuffer.c
++++ b/src/gallium/frontends/wgl/stw_framebuffer.c
+@@ -26,6 +26,7 @@
+  **************************************************************************/
+ 
+ #include "state_tracker/st_context.h"
++#include "main/glthread.h"
+ 
+ #include <windows.h>
+ 
+@@ -773,6 +774,11 @@ DrvSwapBuffers(HDC hdc)
+    if (!stw_dev)
+       return false;
+ 
++   /* glthread validates the framebuffer under its lock, so finish before taking it */
++   struct stw_context *ctx = stw_current_context();
++   if (ctx)
++      _mesa_glthread_finish(ctx->st->ctx);
++
+    fb = stw_framebuffer_from_hdc( hdc );
+    if (fb == NULL)
+       return false;
+diff --git a/src/gallium/frontends/wgl/stw_st.c b/src/gallium/frontends/wgl/stw_st.c
+index c5e9242..154896e 100644
+--- a/src/gallium/frontends/wgl/stw_st.c
++++ b/src/gallium/frontends/wgl/stw_st.c
+@@ -31,6 +31,7 @@
+ #include "pipe/p_state.h"
+ 
+ #include "state_tracker/st_context.h"
++#include "main/glthread.h"
+ 
+ #include "stw_st.h"
+ #include "stw_device.h"
+@@ -424,6 +425,8 @@ stw_st_flush(struct st_context *st,
+    struct pipe_fence_handle **pfence = NULL;
+    struct pipe_fence_handle *fence = NULL;
+ 
++   _mesa_glthread_finish(st->ctx);
++
+    args.st = st;
+    args.stwfb = stwfb;
+    args.flags = flags;

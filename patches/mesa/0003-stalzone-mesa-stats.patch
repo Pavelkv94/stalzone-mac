@@ -1,0 +1,178 @@
+diff --git a/src/gallium/auxiliary/util/u_threaded_context.c b/src/gallium/auxiliary/util/u_threaded_context.c
+index 8896a43..8c1370a 100644
+--- a/src/gallium/auxiliary/util/u_threaded_context.c
++++ b/src/gallium/auxiliary/util/u_threaded_context.c
+@@ -753,9 +753,101 @@ tc_is_sync(struct threaded_context *tc)
+           !next->num_total_slots;
+ }
+ 
++/* STALZONE_MESA_STATS=1: time the API thread spends in tc_sync (waiting for the driver thread, then
++ * executing the unflushed batch itself), by calling function; reported per ~2 s from SwapBuffers.
++ * Aggregates only. */
++#include "util/os_time.h"
++#include "util/simple_mtx.h"
++#define STZ_FUNCS 24
++static struct { const char *func; uint64_t count, wait_ns, exec_ns; } stz_sync[STZ_FUNCS];
++static simple_mtx_t stz_lock = SIMPLE_MTX_INITIALIZER;
++static int stz_enabled = -1;
++
++bool stalzone_stats_enabled(void);
++bool
++stalzone_stats_enabled(void)
++{
++   if (stz_enabled < 0)
++      stz_enabled = debug_get_bool_option("STALZONE_MESA_STATS", false);
++   return stz_enabled;
++}
++
++static void
++stz_record_sync(const char *func, uint64_t wait_ns, uint64_t exec_ns)
++{
++   simple_mtx_lock(&stz_lock);
++   for (unsigned i = 0; i < STZ_FUNCS; i++) {
++      if (!stz_sync[i].func)
++         stz_sync[i].func = func;
++      if (stz_sync[i].func == func) {
++         stz_sync[i].count++;
++         stz_sync[i].wait_ns += wait_ns;
++         stz_sync[i].exec_ns += exec_ns;
++         break;
++      }
++   }
++   simple_mtx_unlock(&stz_lock);
++}
++
++void stalzone_stats_frame(uint64_t swap_ns, uint64_t swap_wait_ns);
++void
++stalzone_stats_frame(uint64_t swap_ns, uint64_t swap_wait_ns)
++{
++   static uint64_t start, frames, swap_total, swap_wait_total;
++   uint64_t now = os_time_get_nano();
++   if (!start) {
++      start = now;
++      return;
++   }
++   frames++;
++   swap_total += swap_ns;
++   swap_wait_total += swap_wait_ns;
++   if (now - start < 2000000000ull)
++      return;
++
++   char top[512] = "";
++   uint64_t sync_ns = 0, syncs = 0;
++   simple_mtx_lock(&stz_lock);
++   bool printed[STZ_FUNCS] = {0};
++   for (unsigned i = 0; i < STZ_FUNCS && stz_sync[i].func; i++) {
++      sync_ns += stz_sync[i].wait_ns + stz_sync[i].exec_ns;
++      syncs += stz_sync[i].count;
++   }
++   /* the 6 most expensive callers */
++   for (unsigned n = 0; n < 6; n++) {
++      int best = -1;
++      for (unsigned i = 0; i < STZ_FUNCS && stz_sync[i].func; i++)
++         if (!printed[i] && stz_sync[i].count && (best < 0 ||
++             stz_sync[i].wait_ns + stz_sync[i].exec_ns > stz_sync[best].wait_ns + stz_sync[best].exec_ns))
++            best = i;
++      if (best < 0)
++         break;
++      printed[best] = true;
++      size_t len = strlen(top);
++      snprintf(top + len, sizeof(top) - len, " %s=%.1f/%.2f+%.2f", stz_sync[best].func,
++               (double)stz_sync[best].count / frames, stz_sync[best].wait_ns / 1e6 / frames,
++               stz_sync[best].exec_ns / 1e6 / frames);
++   }
++   for (unsigned i = 0; i < STZ_FUNCS && stz_sync[i].func; i++)
++      stz_sync[i].count = stz_sync[i].wait_ns = stz_sync[i].exec_ns = 0;
++   simple_mtx_unlock(&stz_lock);
++   char line[1024];
++   snprintf(line, sizeof(line), "MESA-STAT frames=%llu frame_ms=%.2f swap_ms=%.2f swap_wait_ms=%.2f sync_ms=%.2f syncs=%.1f top(count/wait+exec ms per frame):%s\n",
++           (unsigned long long)frames, (now - start) / 1e6 / frames, swap_total / 1e6 / frames,
++           swap_wait_total / 1e6 / frames, sync_ns / 1e6 / frames, (double)syncs / frames, top);
++   /* one write call, so lines from other threads (KK on the unix side) do not split it */
++   fwrite(line, 1, strlen(line), stderr);
++   fflush(stderr);
++   start = now;
++   frames = swap_total = swap_wait_total = 0;
++}
++
+ static void
+ _tc_sync(struct threaded_context *tc, UNUSED const char *info, UNUSED const char *func)
+ {
++   const bool stz = stalzone_stats_enabled();
++   const uint64_t stz_t0 = stz ? os_time_get_nano() : 0;
++   uint64_t stz_t1 = stz_t0;
+    struct tc_batch *last = &tc->batch_slots[tc->last];
+    struct tc_batch *next = &tc->batch_slots[tc->next];
+    bool synced = false;
+@@ -783,6 +875,8 @@ _tc_sync(struct threaded_context *tc, UNUSED const char *info, UNUSED const char
+       util_queue_fence_wait(&last->fence);
+       synced = true;
+    }
++   if (stz)
++      stz_t1 = os_time_get_nano();
+ 
+    tc_debug_check(tc);
+ 
+@@ -805,6 +899,10 @@ _tc_sync(struct threaded_context *tc, UNUSED const char *info, UNUSED const char
+ 
+    if (synced) {
+       p_atomic_inc(&tc->num_syncs);
++      if (stz) {
++         uint64_t stz_t2 = os_time_get_nano();
++         stz_record_sync(func, stz_t1 - stz_t0, stz_t2 - stz_t1);
++      }
+ 
+       if (tc_strcmp(func, "tc_destroy") != 0) {
+          tc_printf("sync %s %s", func, info);
+diff --git a/src/gallium/frontends/wgl/stw_framebuffer.c b/src/gallium/frontends/wgl/stw_framebuffer.c
+index ff8fa08..01f9c31 100644
+--- a/src/gallium/frontends/wgl/stw_framebuffer.c
++++ b/src/gallium/frontends/wgl/stw_framebuffer.c
+@@ -35,6 +35,8 @@
+ #include "util/u_memory.h"
+ #include "hud/hud_context.h"
+ #include "util/os_time.h"
++
++static uint64_t stz_swap_wait_ns; /* STALZONE_MESA_STATS: swap-interval wait in this frame */
+ #include "frontend/api.h"
+ 
+ #include <GL/gl.h>
+@@ -760,19 +762,36 @@ stw_framebuffer_swap_locked(HDC hdc, struct stw_framebuffer *fb)
+ 
+    int interval = fb->swap_interval == -1 ? stw_dev->swap_interval : fb->swap_interval;
+    if (interval != 0 && !fb->winsys_framebuffer) {
++      uint64_t w0 = os_time_get_nano();
+       wait_swap_interval(fb, interval);
++      stz_swap_wait_ns += os_time_get_nano() - w0;
+    }
+ 
+    return stw_st_swap_framebuffer_locked(ctx ? ctx->st : NULL, hdc, fb->drawable);
+ }
+ 
++static BOOL stw_swap_buffers_timed(HDC hdc);
++bool stalzone_stats_enabled(void);
++void stalzone_stats_frame(uint64_t swap_ns, uint64_t swap_wait_ns);
++
+ BOOL APIENTRY
+ DrvSwapBuffers(HDC hdc)
+ {
+-   struct stw_framebuffer *fb;
+-
+    if (!stw_dev)
+       return false;
++   if (!stalzone_stats_enabled())
++      return stw_swap_buffers_timed(hdc);
++   uint64_t t0 = os_time_get_nano();
++   stz_swap_wait_ns = 0;
++   BOOL ret = stw_swap_buffers_timed(hdc);
++   stalzone_stats_frame(os_time_get_nano() - t0, stz_swap_wait_ns);
++   return ret;
++}
++
++static BOOL
++stw_swap_buffers_timed(HDC hdc)
++{
++   struct stw_framebuffer *fb;
+ 
+    /* glthread validates the framebuffer under its lock, so finish before taking it */
+    struct stw_context *ctx = stw_current_context();

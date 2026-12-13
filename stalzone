@@ -1,0 +1,248 @@
+#!/bin/zsh
+# stalzone: install and run STALZONE (classic OpenGL client) on Apple Silicon Macs.
+# Run `./stalzone help` for the list of commands.
+set -euo pipefail
+source "${0:A:h}/lib/env.sh"
+[[ "$STALZONE_HOME" != *" "* ]] || die "STALZONE_HOME must not contain spaces: $STALZONE_HOME"
+
+usage() {
+  cat <<EOF
+Usage: ./stalzone <command>
+
+  install [--artifacts FILE.tar.gz] [--no-launcher]
+                                      download Wine, install our files, create the prefix,
+                                      run the official EXBO installer (skip it with --no-launcher)
+  play                                start the EXBO launcher (then choose Play -> OpenGL)
+  close-launcher                      close the launcher while the game keeps running (saves CPU)
+  stop                                stop every Windows process of this install
+  doctor                              check the install and print what is missing
+  shell <wine args...>                run any Wine command in this prefix (clean environment)
+
+Files go to STALZONE_HOME=$STALZONE_HOME
+EOF
+}
+
+# ---------- helpers ----------
+
+sha256() { shasum -a 256 "$1" | awk '{print $1}'; }
+
+fetch() {  # fetch URL FILE [SHA256]
+  local url=$1 file=$2 want=${3:-}
+  if [[ -f "$file" && -n "$want" && "$(sha256 "$file")" == "$want" ]]; then
+    say "already downloaded: ${file:t}"
+    return 0
+  fi
+  say "downloading ${url:t}"
+  curl -fL --retry 3 --progress-bar -o "$file.part" "$url"
+  if [[ -n "$want" ]]; then
+    local got; got=$(sha256 "$file.part")
+    [[ "$got" == "$want" ]] || { rm -f "$file.part"; die "checksum mismatch for ${file:t}: $got"; }
+  fi
+  mv "$file.part" "$file"
+}
+
+preflight() {
+  [[ "$(uname -m)" == arm64 ]] || die "this needs an Apple Silicon Mac"
+  /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null || die "Rosetta 2 is not installed. Install it with:
+    softwareupdate --install-rosetta"
+  local major; major=$(sw_vers -productVersion | cut -d. -f1)
+  (( major >= 26 )) || warn "macOS $major detected. The graphics driver needs Metal 4 (macOS 26 or newer); only macOS 27 was tested."
+  local free; free=$(df -g "${STALZONE_HOME:h}" 2>/dev/null | awk 'NR==2 {print $4}')
+  [[ -z "$free" ]] || (( free >= 60 )) || warn "only ${free} GB free; the game itself needs about 50 GB"
+}
+
+# The game process is the stalzone.exe with many threads. The anti-cheat helper also has
+# "stalzone.exe" in its command line but far fewer threads.
+game_running() {
+  local p
+  for p in $(pgrep -f 'winetemp.*stalzone\.exe' 2>/dev/null); do
+    (( $(ps -M -p $p | wc -l) > 50 )) && return 0
+  done
+  return 1
+}
+
+# ---------- install steps ----------
+
+install_runner() {
+  if [[ -x "$WINE_BIN/wine" ]]; then say "Wine already installed"; return; fi
+  mkdir -p "$DOWNLOADS"
+  fetch "$SIKARUGIR_TEMPLATE_URL" "$DOWNLOADS/Template-1.0.30.tar.xz" "$SIKARUGIR_TEMPLATE_SHA256"
+  fetch "$SIKARUGIR_ENGINE_URL" "$DOWNLOADS/WS12WineCX24.0.7_7.tar.xz" "$SIKARUGIR_ENGINE_SHA256"
+  local tmp; tmp=$(mktemp -d "$STALZONE_HOME/.runner.XXXXXX")
+  say "assembling $RUNNER"
+  tar -xJf "$DOWNLOADS/Template-1.0.30.tar.xz" -C "$tmp"
+  tar -xJf "$DOWNLOADS/WS12WineCX24.0.7_7.tar.xz" -C "$tmp/Template-1.0.30.app/Contents/Frameworks"
+  [[ -x "$tmp/Template-1.0.30.app/Contents/Frameworks/wswine.bundle/bin/wine" ]] || die "unexpected archive layout"
+  mv "$tmp/Template-1.0.30.app" "$RUNNER"
+  rmdir "$tmp"
+}
+
+install_artifacts() {
+  local src=$1 tmp
+  tmp=$(mktemp -d "$STALZONE_HOME/.artifacts.XXXXXX")
+  tar -xzf "$src" -C "$tmp"
+  local a="$tmp/stalzone-mac-artifacts"
+  [[ -f "$a/SHA256SUMS" ]] || die "not a stalzone-mac artifacts archive: $src"
+  (cd "$a" && shasum -a 256 -c --quiet SHA256SUMS) || die "artifact checksums do not match"
+  say "installing our builds ($(cat "$a/VERSION" 2>/dev/null || echo unknown version))"
+  local f
+  for f in x86_64-unix/winemac.so x86_64-windows/kernelbase.dll; do
+    [[ -f "$WINE_LIB/$f.orig" ]] || cp -p "$WINE_LIB/$f" "$WINE_LIB/$f.orig"
+    cp "$a/wine/$f" "$WINE_LIB/$f"
+  done
+  rm -rf "$KK_DIR" "$MESA_DIR"
+  cp -R "$a/kosmickrisp" "$KK_DIR"
+  cp -R "$a/mesa" "$MESA_DIR"
+  mkdir -p "$STALZONE_HOME/licenses"
+  cp -R "$a/LICENSES/." "$STALZONE_HOME/licenses/"
+  cp "$a/SOURCES.md" "$STALZONE_HOME/licenses/"
+  # A browser download marks files as quarantined; macOS then refuses to load the driver.
+  xattr -dr com.apple.quarantine "$KK_DIR" 2>/dev/null || true
+  codesign --verify "$KK_DIR/libvulkan_kosmickrisp.dylib" || die "the KosmicKrisp driver signature is broken"
+  rm -rf "$tmp"
+}
+
+write_registry() {
+  local reg="$STALZONE_HOME/.settings.reg"
+  # Mesa (Windows side) settings. EXENS starts the game as a service, so they must be
+  # machine-wide (HKLM); HKCU\Environment would override them, so it gets the same driver.
+  cat > "$reg" <<'EOF'
+REGEDIT4
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Control\Session Manager\Environment]
+"GALLIUM_DRIVER"="zink"
+"MESA_GL_VERSION_OVERRIDE"="3.3COMPAT"
+"MESA_GLSL_VERSION_OVERRIDE"="330"
+"force_glsl_extensions_warn"="true"
+
+[HKEY_CURRENT_USER\Environment]
+"GALLIUM_DRIVER"="zink"
+
+[HKEY_CURRENT_USER\Software\Wine\AppDefaults\stalzone.exe\DllOverrides]
+"opengl32"="native"
+
+[HKEY_CURRENT_USER\Software\Wine\AppDefaults\stalzonew.exe\DllOverrides]
+"opengl32"="native"
+EOF
+  "$WINEC" regedit /S "Z:${reg//\//\\}"
+  rm -f "$reg"
+}
+
+install_prefix() {
+  local sys="$WINEPREFIX/drive_c/windows/system32"
+  if [[ ! -f "$WINEPREFIX/system.reg" ]]; then
+    say "creating the Wine prefix $WINEPREFIX"
+    WINEC_ENV="WINEDLLOVERRIDES=mscoree,mshtml=" "$WINEC" wineboot -i
+    WINEC_TOOL=wineserver "$WINEC" -w
+  fi
+  say "writing graphics settings to the registry"
+  write_registry
+  WINEC_TOOL=wineserver "$WINEC" -w
+  say "installing Mesa (OpenGL on Vulkan) for the game"
+  cp "$MESA_DIR"/{opengl32.dll,libgallium_wgl.dll,libwinpthread-1.dll} "$sys/"
+}
+
+install_exbo() {
+  if exbo_dir >/dev/null; then say "EXBO launcher already installed"; return; fi
+  mkdir -p "$DOWNLOADS"
+  fetch "$EXBO_INSTALLER_URL" "$DOWNLOADS/${EXBO_INSTALLER_URL:t}"
+  say "installer SHA-256: $(sha256 "$DOWNLOADS/${EXBO_INSTALLER_URL:t}")"
+  say "starting the official EXBO installer; finish it in its window."
+  say "If the launcher opens by itself afterwards, close it: the game must be started with ./stalzone play"
+  "$WINEC" "$DOWNLOADS/${EXBO_INSTALLER_URL:t}" || true
+  WINEC_TOOL=wineserver "$WINEC" -w
+  exbo_dir >/dev/null || die "the EXBO launcher was not found after the installer. See docs/TROUBLESHOOTING.md"
+}
+
+cmd_install() {
+  local artifacts="" launcher=1
+  while (( $# )); do
+    case $1 in
+      --artifacts) artifacts=${2:?}; shift 2 ;;
+      --no-launcher) launcher=0; shift ;;
+      *) die "unknown option $1" ;;
+    esac
+  done
+  preflight
+  mkdir -p "$STALZONE_HOME" "$LOG_DIR"
+  install_runner
+  if [[ -z "$artifacts" ]]; then
+    [[ -n "$ARTIFACTS_URL" ]] || die "pass --artifacts FILE.tar.gz (from GitHub Releases or build/package.sh)"
+    mkdir -p "$DOWNLOADS"
+    artifacts="$DOWNLOADS/${ARTIFACTS_URL:t}"
+    fetch "$ARTIFACTS_URL" "$artifacts"
+  fi
+  install_artifacts "${artifacts:A}"
+  install_prefix
+  if (( launcher )); then
+    install_exbo
+    say "done. Start the game with: ./stalzone play"
+  else
+    say "done (EXBO launcher not installed)"
+  fi
+}
+
+cmd_play() {
+  local exbo; exbo=$(exbo_dir) || die "EXBO launcher not installed (run: ./stalzone install)"
+  [[ -r "$KK_ICD" ]] || die "graphics driver missing (run: ./stalzone install)"
+  play_env
+  mkdir -p "$LOG_DIR"
+  local log="$LOG_DIR/play-$(date +%Y%m%d-%H%M%S).log"
+  WINEC_TOOL=wineserver "$WINEC" -k 2>/dev/null || true
+  WINEC_TOOL=wineserver "$WINEC" -w
+  cd "$exbo/java"
+  print -r -- "$(date '+%F %T') stalzone play" > "$log"
+  # The launcher's console output is filtered to graphics lines only (no environment, no account data).
+  nohup zsh -c '"$0" bin/ExboLauncher.exe 2>&1 | python3 "$1" >> "$2"' \
+    "$WINEC" "$STALZONE_REPO/lib/graphics-log.py" "$log" >/dev/null 2>&1 &!
+  say "EXBO launcher is starting. In it choose: Play -> OpenGL"
+  say "log: $log"
+}
+
+cmd_close_launcher() {
+  # The launcher hides its window during play, but one of its threads keeps ~40% of a core busy.
+  # Only ExboLauncher.exe is closed, and only while the game runs. The anti-cheat is not touched.
+  game_running || die "the game is not running; leaving the launcher alone"
+  local pids; pids=($(pgrep -x ExboLauncher.exe || true))
+  (( ${#pids} )) || { say "launcher already closed"; return; }
+  kill -TERM $pids
+  say "launcher closed; the game keeps running"
+}
+
+cmd_stop() {
+  WINEC_TOOL=wineserver "$WINEC" -k 2>/dev/null || true
+  say "stopped"
+}
+
+cmd_doctor() {
+  local ok=1 f
+  check() { if eval "$2"; then print "  ok   $1"; else print "  MISS $1"; ok=0; fi; }
+  print "STALZONE_HOME=$STALZONE_HOME"
+  check "Apple Silicon" '[[ "$(uname -m)" == arm64 ]]'
+  check "Rosetta 2" '/usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null'
+  check "Wine ($RUNNER)" '[[ -x "$WINE_BIN/wine" ]]'
+  check "patched winemac.so" '[[ -f "$WINE_LIB/x86_64-unix/winemac.so.orig" ]]'
+  check "patched kernelbase.dll" '[[ -f "$WINE_LIB/x86_64-windows/kernelbase.dll.orig" ]]'
+  check "KosmicKrisp driver" '[[ -r "$KK_ICD" ]] && codesign --verify "$KK_DIR/libvulkan_kosmickrisp.dylib" 2>/dev/null'
+  check "Wine prefix" '[[ -f "$WINEPREFIX/system.reg" ]]'
+  for f in opengl32.dll libgallium_wgl.dll libwinpthread-1.dll; do
+    check "Mesa $f in prefix" "cmp -s '$MESA_DIR/$f' '$WINEPREFIX/drive_c/windows/system32/$f'"
+  done
+  check "Zink set in registry" 'grep -q "\"GALLIUM_DRIVER\"=\"zink\"" "$WINEPREFIX/system.reg" 2>/dev/null'
+  check "EXBO launcher" 'exbo_dir >/dev/null'
+  (( ok )) && say "everything is in place" || warn "something is missing; run ./stalzone install"
+}
+
+# ---------- main ----------
+
+cmd=${1:-help}; (( $# )) && shift
+case $cmd in
+  install) cmd_install "$@" ;;
+  play) cmd_play ;;
+  close-launcher) cmd_close_launcher ;;
+  stop) cmd_stop ;;
+  doctor) cmd_doctor ;;
+  shell) "$WINEC" "$@" ;;
+  help|-h|--help) usage ;;
+  *) usage; exit 1 ;;
+esac

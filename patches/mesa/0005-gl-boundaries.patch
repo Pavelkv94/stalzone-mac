@@ -1,0 +1,153 @@
+--- a/src/gallium/auxiliary/util/u_threaded_context.c
++++ b/src/gallium/auxiliary/util/u_threaded_context.c
+@@ -47,11 +47,50 @@
+    return callers;
+ }
+ 
++static __thread struct stz_frame stz_thread;
++DEBUG_GET_ONCE_NUM_OPTION(stz_gl, "STALZONE_GL_STATS", 0)
++
+ struct stz_frame *
+ stz_get_frame(void)
+ {
+-   static __thread struct stz_frame frame;
+-   return debug_get_option_stz_stats() ? &frame : NULL;
++   return debug_get_option_stz_stats() ? &stz_thread : NULL;
++}
++
++unsigned
++stz_gl_stride(void)
++{
++   int stride = debug_get_option_stz_gl();
++   return stride >= 1 && stride <= 16 && stz_get_frame() ? stride : 0;
++}
++
++/* A callback can reenter GL. Attribute it only to the outermost call. */
++struct stz_frame *
++stz_gl_enter(const char *name)
++{
++   struct stz_frame *f = &stz_thread;
++   if (!f->gl_sampled)
++      return NULL;
++   if (!f->gl_depth++) {
++      f->gl_start = os_time_get_nano();
++      stz_gl_gap(f, f->gl_start, name);
++      f->gl_name = name;
++      f->gl_calls++;
++   }
++   return f;
++}
++
++void
++stz_gl_leave(struct stz_frame *f)
++{
++   if (!f->gl_depth || --f->gl_depth)
++      return;
++   f->gl_last = os_time_get_nano();
++   uint64_t duration = f->gl_last - f->gl_start;
++   f->gl_total += duration;
++   if (duration > f->gl_max) {
++      f->gl_max = duration;
++      f->gl_max_fn = f->gl_name;
++   }
+ }
+ 
+ #if !DETECT_OS_WINDOWS
+@@ -4243,7 +4282,19 @@
+       tc->query_ended = false;
+    }
+    tc_set_driver_thread(tc);
++   /* This direct flush happens after tc_sync. Do not count worker flushes. */
++   struct stz_frame *stz = stz_get_frame();
++   uint64_t t0 = stz_begin(stz);
+    pipe->flush(pipe, fence, flags);
++   if (stz) {
++      uint64_t duration = stz_elapsed(stz, t0);
++      stz->pipe_flush_calls++;
++      stz->pipe_flush += duration;
++      if (duration > stz->pipe_flush_max) {
++         stz->pipe_flush_max = duration;
++         stz->pipe_flush_flags = flags;
++      }
++   }
+    tc_clear_driver_thread(tc);
+    tc->flushing = false;
+ }
+--- a/src/gallium/frontends/wgl/stw_framebuffer.c
++++ b/src/gallium/frontends/wgl/stw_framebuffer.c
+@@ -786,7 +786,13 @@
+       return stw_swap_buffers_timed(hdc);
+    uint64_t t0 = stz_begin(stz);
+    uint64_t sync0 = stz->wait + stz->exec;
++   /* A swap reentered from within GL cannot be partitioned reliably. */
++   bool sample = stz->gl_sampled && !stz->gl_depth;
++   if (sample)
++      stz_gl_gap(stz, t0, "SwapBuffers");
++   stz->gl_sampled = 0;
+    BOOL ret = stw_swap_buffers_timed(hdc);
++   stz->gl_sampled = sample;
+    stz->swap_sync = stz->wait + stz->exec - sync0;
+    if (ret)
+       stz_present(stz, t0, os_time_get_nano());
+--- a/src/mesa/main/context.c
++++ b/src/mesa/main/context.c
+@@ -153,6 +153,7 @@
+ 
+ #include "state_tracker/st_cb_texture.h"
+ #include "state_tracker/st_cb_flush.h"
++#include "util/stz_trace.h"
+ 
+ #ifndef MESA_VERBOSE
+ int MESA_VERBOSE = 0;
+@@ -916,9 +917,13 @@
+       _mesa_init_dispatch_save_begin_end(ctx);
+    }
+ 
+-   if ((MESA_VERBOSE & VERBOSE_API) &&
+-       !_mesa_init_dispatch_trace(ctx))
++   if (stz_gl_stride()) {
++      if (!stz_init_gl_trace(ctx))
++         return false;
++   } else if ((MESA_VERBOSE & VERBOSE_API) &&
++              !_mesa_init_dispatch_trace(ctx)) {
+       return false;
++   }
+ 
+    /* This binds the dispatch table to the context, but MakeCurrent will
+     * bind it for the user. If glthread is enabled, it will override it.
+--- a/src/mesa/glapi/glapi/gen/api_trace_c.py
++++ b/src/mesa/glapi/glapi/gen/api_trace_c.py
+@@ -272,6 +272,33 @@
+             self.print_wrapper(f)
+         self.print_install(functions)
+ 
++        # Separate timing table: don't inspect or format application arguments.
++        print('#include "util/stz_trace.h"')
++        for f in functions:
++            ret = f.return_type
++            called = f.get_called_parameter_string() or ''
++            print(f'static {ret} GLAPIENTRY')
++            print(f'stz_gl_{f.name}({f.get_parameter_string()})')
++            print('{')
++            print('   GET_CURRENT_CONTEXT(ctx);')
++            print(f'   struct stz_frame *_stz = stz_gl_enter("gl{f.name}");')
++            assign = f'{ret} _stz_ret = ' if ret != 'void' else ''
++            print(f'   {assign}CALL_{f.name}(ctx->Dispatch.RealPublished, ({called}));')
++            print('   if (_stz) stz_gl_leave(_stz);')
++            if ret != 'void':
++                print('   return _stz_ret;')
++            print('}')
++
++        print('bool stz_init_gl_trace(struct gl_context *ctx)')
++        print('{')
++        print('   struct _glapi_table *table = _mesa_alloc_dispatch_table(false);')
++        print('   if (!table) return false;')
++        for f in functions:
++            print(f'   SET_{f.name}(table, stz_gl_{f.name});')
++        print('   ctx->Dispatch.Trace = table;')
++        print('   return true;')
++        print('}')
++
+ 
+ if __name__ == '__main__':
+     apiexec.print_glapi_file(PrintCode())

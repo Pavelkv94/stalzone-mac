@@ -1,0 +1,41 @@
+From 7fe0dd348a19823aa6b544a9d3b411cdf9677c2b Mon Sep 17 00:00:00 2001
+From: stalzone-on-mac <stalzone@localhost>
+Date: Sat, 12 Dec 2026 16:24:48 +0100
+Subject: [PATCH] winemac.drv: Show layered windows after the first
+ UpdateLayeredWindow.
+
+win32u applies the window position before calling the driver's
+UpdateLayeredWindow, so on the first call macdrv_WindowPosChanged skips
+showing the not-yet-layered window, and UpdateLayeredWindow then marks it
+layered without showing it. Apps that call UpdateLayeredWindow only once
+(e.g. a static JavaFX TRANSPARENT stage such as the EXBO launcher) stay
+invisible. Show the window there, as SetLayeredWindowAttributes does.
+
+Against CrossOver 24.0.7 open-source Wine (Sikarugir WS12WineCX24.0.7).
+---
+ dlls/winemac.drv/window.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/dlls/winemac.drv/window.c b/dlls/winemac.drv/window.c
+index 64a864a..ec441e4 100644
+--- a/dlls/winemac.drv/window.c
++++ b/dlls/winemac.drv/window.c
+@@ -2074,6 +2074,15 @@ BOOL macdrv_UpdateLayeredWindow(HWND hwnd, const UPDATELAYEREDWINDOWINFO *info,
+         /* The ULW flags are a superset of the LWA flags. */
+         sync_window_opacity(data, info->crKey, alpha, TRUE, info->dwFlags);
+ 
++        /* Layered windows are not shown until their attributes are set (see WindowPosChanged).
++         * win32u applies the window position *before* calling us, so on the first
++         * UpdateLayeredWindow the window was skipped; show it now that it has content,
++         * like SetLayeredWindowAttributes does. Otherwise an app that calls
++         * UpdateLayeredWindow only once (e.g. a static JavaFX TRANSPARENT stage) stays invisible. */
++        if (data->cocoa_window && !data->on_screen &&
++            (NtUserGetWindowLongW(hwnd, GWL_STYLE) & WS_VISIBLE))
++            show_window(data);
++
+         release_win_data(data);
+     }
+ 
+-- 
+2.39.5 (Apple Git-154)
+

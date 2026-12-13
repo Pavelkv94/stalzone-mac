@@ -1,0 +1,351 @@
+diff --git a/src/gallium/drivers/zink/zink_draw.cpp b/src/gallium/drivers/zink/zink_draw.cpp
+index 6ddccee..ec3a91b 100644
+--- a/src/gallium/drivers/zink/zink_draw.cpp
++++ b/src/gallium/drivers/zink/zink_draw.cpp
+@@ -757,7 +757,8 @@ zink_draw(struct pipe_context *pctx,
+                                      DYNAMIC_STATE != ZINK_DYNAMIC_VERTEX_INPUT2 &&
+                                      ctx->vertex_state_changed;
+    bool pipeline_changed = false;
+-   if (ctx->gfx_pipeline_state.dirty || rp_state != ctx->gfx_pipeline_state.rp_state || ctx->gfx_dirty || ctx->dirty_gfx_stages || prim_changed || pipeline_idx_changed || vertex_input_changed || BATCH_CHANGED) {
++   if (ctx->gfx_pipeline_state.dirty || rp_state != ctx->gfx_pipeline_state.rp_state || ctx->gfx_dirty || ctx->dirty_gfx_stages || prim_changed || pipeline_idx_changed || vertex_input_changed || BATCH_CHANGED ||
++       unlikely(ctx->stz_pipeline_retry)) {
+       if (!update_gfx_pipeline<DYNAMIC_STATE, BATCH_CHANGED>(ctx, bs, mode, &pipeline_changed))
+          return;
+    }
+diff --git a/src/gallium/drivers/zink/zink_pipeline.c b/src/gallium/drivers/zink/zink_pipeline.c
+index 9f73abe..e410d1b 100644
+--- a/src/gallium/drivers/zink/zink_pipeline.c
++++ b/src/gallium/drivers/zink/zink_pipeline.c
+@@ -38,14 +38,14 @@
+ 
+ #define GFX_INPUT_MESH 32
+ 
+-VkPipeline
+-zink_create_gfx_pipeline(struct zink_screen *screen,
+-                         struct zink_gfx_program *prog,
+-                         struct zink_shader_object *objs,
+-                         struct zink_gfx_pipeline_state *state,
+-                         const uint8_t *binding_map,
+-                         VkPrimitiveTopology primitive_topology,
+-                         bool optimize)
++static VkPipeline
++create_gfx_pipeline(struct zink_screen *screen,
++                    struct zink_gfx_program *prog,
++                    struct zink_shader_object *objs,
++                    struct zink_gfx_pipeline_state *state,
++                    const uint8_t *binding_map,
++                    VkPrimitiveTopology primitive_topology,
++                    bool optimize, bool testonly)
+ {
+    struct zink_rasterizer_hw_state *hw_rast_state = (void*)&state->dyn_state3;
+    VkPipelineVertexInputStateCreateInfo vertex_input_state;
+@@ -342,6 +342,9 @@ zink_create_gfx_pipeline(struct zink_screen *screen,
+       pci.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
+    if (!optimize)
+       pci.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
++   /* STALZONE: only take the pipeline if the driver cache already has it */
++   if (testonly)
++      pci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+    if (screen->info.have_EXT_attachment_feedback_loop_dynamic_state) {
+       dynamicStateEnables[state_count++] = VK_DYNAMIC_STATE_ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT;
+    } else {
+@@ -421,7 +424,8 @@ zink_create_gfx_pipeline(struct zink_screen *screen,
+       VKSCR(CreateGraphicsPipelines)(screen->dev, prog->base.pipeline_cache, 1, &pci, NULL, &pipeline),
+       u_rwlock_wrunlock(&prog->base.pipeline_cache_lock);
+       if (result != VK_SUCCESS) {
+-         mesa_loge("ZINK: vkCreateGraphicsPipelines failed (%s)", vk_Result_to_str(result));
++         if (!(testonly && result == VK_PIPELINE_COMPILE_REQUIRED))
++            mesa_loge("ZINK: vkCreateGraphicsPipelines failed (%s)", vk_Result_to_str(result));
+          return VK_NULL_HANDLE;
+       }
+    );
+@@ -429,6 +433,30 @@ zink_create_gfx_pipeline(struct zink_screen *screen,
+    return pipeline;
+ }
+ 
++VkPipeline
++zink_create_gfx_pipeline(struct zink_screen *screen,
++                         struct zink_gfx_program *prog,
++                         struct zink_shader_object *objs,
++                         struct zink_gfx_pipeline_state *state,
++                         const uint8_t *binding_map,
++                         VkPrimitiveTopology primitive_topology,
++                         bool optimize)
++{
++   return create_gfx_pipeline(screen, prog, objs, state, binding_map, primitive_topology, optimize, false);
++}
++
++VkPipeline
++zink_create_gfx_pipeline_cached(struct zink_screen *screen,
++                                struct zink_gfx_program *prog,
++                                struct zink_shader_object *objs,
++                                struct zink_gfx_pipeline_state *state,
++                                const uint8_t *binding_map,
++                                VkPrimitiveTopology primitive_topology,
++                                bool optimize)
++{
++   return create_gfx_pipeline(screen, prog, objs, state, binding_map, primitive_topology, optimize, true);
++}
++
+ VkPipeline
+ zink_create_compute_pipeline(struct zink_screen *screen, struct zink_compute_program *comp, struct zink_compute_pipeline_state *state)
+ {
+diff --git a/src/gallium/drivers/zink/zink_pipeline.h b/src/gallium/drivers/zink/zink_pipeline.h
+index 7b050f1..a8437be 100644
+--- a/src/gallium/drivers/zink/zink_pipeline.h
++++ b/src/gallium/drivers/zink/zink_pipeline.h
+@@ -49,6 +49,17 @@ zink_create_gfx_pipeline(struct zink_screen *screen,
+                          VkPrimitiveTopology primitive_topology,
+                          bool optimize);
+ 
++/* STALZONE: like zink_create_gfx_pipeline, but returns VK_NULL_HANDLE
++ * instead of compiling when the pipeline is not in the driver cache. */
++VkPipeline
++zink_create_gfx_pipeline_cached(struct zink_screen *screen,
++                                struct zink_gfx_program *prog,
++                                struct zink_shader_object *objs,
++                                struct zink_gfx_pipeline_state *state,
++                                const uint8_t *binding_map,
++                                VkPrimitiveTopology primitive_topology,
++                                bool optimize);
++
+ VkPipeline
+ zink_create_compute_pipeline(struct zink_screen *screen, struct zink_compute_program *comp, struct zink_compute_pipeline_state *state);
+ 
+diff --git a/src/gallium/drivers/zink/zink_program.c b/src/gallium/drivers/zink/zink_program.c
+index 5f8d93e..899fccb 100644
+--- a/src/gallium/drivers/zink/zink_program.c
++++ b/src/gallium/drivers/zink/zink_program.c
+@@ -965,6 +965,45 @@ optimized_shobj_compile_job(void *data, void *gdata, int thread_index)
+    /* no unoptimized_pipeline dance */
+ }
+ 
++/* STALZONE: build a pipeline that is not in the driver cache off the draw
++ * thread. Runs on screen->stz_async_queue with private copies of everything
++ * zink_create_gfx_pipeline reads (it also writes vertex strides into the
++ * vertex input state, so the live context state must not be used). */
++static void
++stz_async_pipeline_job(void *data, void *gdata, int thread_index)
++{
++   struct zink_gfx_pipeline_cache_entry *pc_entry = data;
++   struct zink_screen *screen = gdata;
++   pc_entry->pipeline = zink_create_gfx_pipeline(screen, pc_entry->prog, pc_entry->stz_async_objs, &pc_entry->state,
++                                                 pc_entry->stz_async_binding_map ? pc_entry->stz_async_vi->binding_map : NULL,
++                                                 pc_entry->stz_async_vkmode, true);
++   p_atomic_dec(&pc_entry->prog->stz_async_inflight);
++}
++
++bool
++zink_stz_async_pipeline_queue(struct zink_context *ctx, struct zink_gfx_pipeline_cache_entry *pc_entry,
++                              const struct zink_gfx_pipeline_state *state, VkPrimitiveTopology vkmode,
++                              bool binding_map)
++{
++   struct zink_screen *screen = zink_screen(ctx->base.screen);
++   struct zink_gfx_program *prog = pc_entry->prog;
++   if (state->element_state) {
++      pc_entry->stz_async_vi = malloc(sizeof(*pc_entry->stz_async_vi));
++      if (!pc_entry->stz_async_vi)
++         return false;
++      memcpy(pc_entry->stz_async_vi, state->element_state, sizeof(*pc_entry->stz_async_vi));
++      pc_entry->state.element_state = pc_entry->stz_async_vi;
++   }
++   memcpy(pc_entry->stz_async_objs, prog->objs, sizeof(pc_entry->stz_async_objs));
++   pc_entry->stz_async_vkmode = vkmode;
++   pc_entry->stz_async_binding_map = binding_map;
++   pc_entry->stz_async_pending = true;
++   p_atomic_inc(&prog->stz_async_inflight);
++   p_atomic_inc(&screen->stz_async_jobs);
++   util_queue_add_job(&screen->stz_async_queue, pc_entry, &pc_entry->fence, stz_async_pipeline_job, NULL, 0);
++   return true;
++}
++
+ void
+ zink_gfx_program_compile_queue(struct zink_context *ctx, struct zink_gfx_pipeline_cache_entry *pc_entry)
+ {
+@@ -1859,6 +1898,7 @@ zink_destroy_gfx_program(struct zink_screen *screen,
+          util_queue_fence_wait(&pc_entry->fence);
+          VKSCR(DestroyPipeline)(screen->dev, pc_entry->pipeline, NULL);
+          VKSCR(DestroyPipeline)(screen->dev, pc_entry->gpl.unoptimized_pipeline, NULL);
++         free(pc_entry->stz_async_vi);
+          free(pc_entry);
+       }
+    }
+diff --git a/src/gallium/drivers/zink/zink_program.h b/src/gallium/drivers/zink/zink_program.h
+index 5d48b7e..5c12fea 100644
+--- a/src/gallium/drivers/zink/zink_program.h
++++ b/src/gallium/drivers/zink/zink_program.h
+@@ -136,6 +136,10 @@ uint32_t hash_gfx_input_dynamic(const void *key);
+ 
+ void
+ zink_gfx_program_compile_queue(struct zink_context *ctx, struct zink_gfx_pipeline_cache_entry *pc_entry);
++bool
++zink_stz_async_pipeline_queue(struct zink_context *ctx, struct zink_gfx_pipeline_cache_entry *pc_entry,
++                              const struct zink_gfx_pipeline_state *state, VkPrimitiveTopology vkmode,
++                              bool binding_map);
+ void
+ zink_program_finish(struct zink_context *ctx, struct zink_program *pg);
+ 
+diff --git a/src/gallium/drivers/zink/zink_program_state.hpp b/src/gallium/drivers/zink/zink_program_state.hpp
+index f53e88e..81d801d 100644
+--- a/src/gallium/drivers/zink/zink_program_state.hpp
++++ b/src/gallium/drivers/zink/zink_program_state.hpp
+@@ -118,6 +118,8 @@ zink_get_gfx_pipeline(struct zink_context *ctx,
+    MESA_TRACE_FUNC();
+    struct zink_screen *screen = zink_screen(ctx->base.screen);
+    bool uses_dynamic_stride = state->uses_dynamic_stride;
++   const bool stz_retry = ctx->stz_pipeline_retry;
++   ctx->stz_pipeline_retry = false;
+ 
+    VkPrimitiveTopology vkmode = IS_MESH ? VK_PRIMITIVE_TOPOLOGY_MAX_ENUM : zink_primitive_topology(mode);
+    const unsigned idx = IS_MESH ? 0 : get_gfx_pipeline_idx<DYNAMIC_STATE>(screen, mode);
+@@ -126,7 +128,7 @@ zink_get_gfx_pipeline(struct zink_context *ctx,
+       if (!state->mesh_dirty && !state->mesh_modules_changed)
+          return state->mesh_pipeline;
+    } else {
+-      if (!state->dirty && !state->modules_changed && idx == state->idx && !ctx->vertex_state_changed &&
++      if (!state->dirty && !state->modules_changed && idx == state->idx && !ctx->vertex_state_changed && !stz_retry &&
+           ((DYNAMIC_STATE == ZINK_DYNAMIC_VERTEX_INPUT || DYNAMIC_STATE == ZINK_DYNAMIC_VERTEX_INPUT2)))
+          return state->pipeline;
+    }
+@@ -276,6 +278,27 @@ zink_get_gfx_pipeline(struct zink_context *ctx,
+                /* trigger async optimized pipeline compile if this was the fast-linked unoptimized pipeline */
+                zink_gfx_program_compile_queue(ctx, pc_entry);
+          }
++      } else if (!HAVE_LIB && !IS_MESH && unlikely(screen->stz_async_pipelines) &&
++                 /* the very first pipeline of a context is built synchronously:
++                  * skipping it would leave the hash bookkeeping without a bound pipeline */
++                 state->pipeline != VK_NULL_HANDLE) {
++         /* STALZONE: take the pipeline from the driver cache if it is there
++          * (cheap); otherwise build it in the background and skip the draws
++          * that need it until it is ready, instead of stalling the frame. */
++         const bool use_map = DYNAMIC_STATE != ZINK_DYNAMIC_VERTEX_INPUT2 && DYNAMIC_STATE != ZINK_DYNAMIC_VERTEX_INPUT;
++         /* the cached attempt takes the program's pipeline cache lock, which a
++          * running background build holds: don't wait for it */
++         if (!p_atomic_read(&prog->stz_async_inflight))
++            pc_entry->pipeline = zink_create_gfx_pipeline_cached(screen, prog, prog->objs, state,
++                                                                 use_map ? state->element_state->binding_map : NULL,
++                                                                 vkmode, true);
++         if (pc_entry->pipeline) {
++            p_atomic_inc(&screen->stz_async_hits);
++         } else if (!zink_stz_async_pipeline_queue(ctx, pc_entry, state, vkmode, use_map)) {
++            pc_entry->pipeline = zink_create_gfx_pipeline(screen, prog, prog->objs, state,
++                                                          use_map ? state->element_state->binding_map : NULL,
++                                                          vkmode, true);
++         }
+       } else {
+          /* optimize by default only when expecting precompiles in order to reduce stuttering */
+          if (DYNAMIC_STATE != ZINK_DYNAMIC_VERTEX_INPUT2 && DYNAMIC_STATE != ZINK_DYNAMIC_VERTEX_INPUT && !IS_MESH)
+@@ -286,13 +309,27 @@ zink_get_gfx_pipeline(struct zink_context *ctx,
+             /* trigger async optimized pipeline compile if this was an unoptimized pipeline */
+             zink_gfx_program_compile_queue(ctx, pc_entry);
+       }
+-      if (pc_entry->pipeline == VK_NULL_HANDLE)
++      if (pc_entry->pipeline == VK_NULL_HANDLE && !pc_entry->stz_async_pending)
+          return VK_NULL_HANDLE;
+ 
+-      zink_screen_update_pipeline_cache(screen, &prog->base, false);
++      if (pc_entry->pipeline != VK_NULL_HANDLE)
++         zink_screen_update_pipeline_cache(screen, &prog->base, false);
+    }
+ 
+    struct zink_gfx_pipeline_cache_entry *cache_entry = (struct zink_gfx_pipeline_cache_entry *)entry->data;
++   if (unlikely(cache_entry->stz_async_pending)) {
++      /* STALZONE: still building in the background: skip this draw and make
++       * the next draw look the pipeline up again */
++      if (!util_queue_fence_is_signalled(&cache_entry->fence)) {
++         p_atomic_inc(&screen->stz_async_skips);
++         ctx->stz_pipeline_retry = true;
++         return VK_NULL_HANDLE;
++      }
++      cache_entry->stz_async_pending = false;
++      if (cache_entry->pipeline == VK_NULL_HANDLE)
++         return VK_NULL_HANDLE;
++      zink_screen_update_pipeline_cache(screen, &prog->base, false);
++   }
+    if (IS_MESH)
+       state->mesh_pipeline = cache_entry->pipeline;
+    else
+diff --git a/src/gallium/drivers/zink/zink_screen.c b/src/gallium/drivers/zink/zink_screen.c
+index d05df40..a028080 100644
+--- a/src/gallium/drivers/zink/zink_screen.c
++++ b/src/gallium/drivers/zink/zink_screen.c
+@@ -1677,6 +1677,12 @@ zink_destroy_screen(struct pipe_screen *pscreen)
+       _mesa_set_fini(&screen->mesh_pipeline_libs[i], NULL);
+ 
+    u_transfer_helper_destroy(pscreen->transfer_helper);
++   if (screen->stz_async_pipelines) {
++      util_queue_finish(&screen->stz_async_queue);
++      util_queue_destroy(&screen->stz_async_queue);
++      mesa_logi("zink: async pipelines: %u built in background, %u cache hits, %u draws skipped",
++                screen->stz_async_jobs, screen->stz_async_hits, screen->stz_async_skips);
++   }
+    if (util_queue_is_initialized(&screen->cache_get_thread)) {
+       util_queue_finish(&screen->cache_get_thread);
+       util_queue_destroy(&screen->cache_get_thread);
+@@ -3815,6 +3821,16 @@ zink_internal_create_screen(const struct pipe_screen_config *config, int64_t dev
+    if (!util_queue_init(&screen->cache_get_thread, "zcfq", 8, 4,
+                         UTIL_QUEUE_INIT_RESIZE_IF_FULL, screen))
+       goto fail;
++   /* STALZONE: without GPL or shader objects every new pipeline is compiled on
++    * the draw thread (hundreds of ms through KosmicKrisp+Metal). Opt in to
++    * building them on a separate queue and skipping their draws meanwhile. */
++   if (!screen->info.have_EXT_graphics_pipeline_library && !screen->info.have_EXT_shader_object &&
++       debug_get_bool_option("ZINK_ASYNC_PIPELINES", false)) {
++      screen->stz_async_pipelines = util_queue_init(&screen->stz_async_queue, "zstz", 64, 2,
++                                                    UTIL_QUEUE_INIT_RESIZE_IF_FULL, screen);
++      if (screen->stz_async_pipelines)
++         mesa_logi("zink: async pipeline builds enabled (ZINK_ASYNC_PIPELINES)");
++   }
+    populate_format_props(screen);
+ 
+    slab_create_parent(&screen->transfer_pool, sizeof(struct zink_transfer), 16);
+diff --git a/src/gallium/drivers/zink/zink_types.h b/src/gallium/drivers/zink/zink_types.h
+index a6cddae..3ad4da8 100644
+--- a/src/gallium/drivers/zink/zink_types.h
++++ b/src/gallium/drivers/zink/zink_types.h
+@@ -1155,6 +1155,15 @@ struct zink_gfx_pipeline_cache_entry {
+       } gpl;
+       struct zink_shader_object shobjs[MESA_SHADER_MESH_STAGES];
+    };
++   /* STALZONE async pipelines (drivers without GPL/shader objects):
++    * the pipeline is built on screen->stz_async_queue; draws using this
++    * entry are skipped until 'fence' signals. The job works on private
++    * copies of the shader modules and vertex input state. */
++   bool stz_async_pending;
++   bool stz_async_binding_map;
++   VkPrimitiveTopology stz_async_vkmode;
++   struct zink_shader_object stz_async_objs[MESA_SHADER_MESH_STAGES];
++   struct zink_vertex_elements_hw_state *stz_async_vi;
+ };
+ 
+ struct zink_gfx_lib_cache {
+@@ -1171,6 +1180,9 @@ struct zink_gfx_lib_cache {
+ struct zink_gfx_program {
+    struct zink_program base;
+ 
++   /* STALZONE: async pipeline jobs in flight for this program */
++   uint32_t stz_async_inflight;
++
+    bool is_separable; //not a full program
+ 
+    uint32_t stages_present; //mask of stages present in this program
+@@ -1485,6 +1497,10 @@ struct zink_screen {
+    struct disk_cache *disk_cache;
+    struct util_queue cache_put_thread;
+    struct util_queue cache_get_thread;
++   /* STALZONE: ZINK_ASYNC_PIPELINES=1 builds missing pipelines off the draw thread */
++   bool stz_async_pipelines;
++   struct util_queue stz_async_queue;
++   uint32_t stz_async_jobs, stz_async_hits, stz_async_skips;
+ 
+    /* there are 5 gfx stages, but VS and FS are assumed to be always present,
+     * thus only 3 stages need to be considered, giving 2^3 = 8 program caches.
+@@ -2077,6 +2093,8 @@ struct zink_context {
+    uint32_t vertex_element_state_counter;
+ 
+    bool gfx_dirty;
++   /* STALZONE: last draw was skipped while its pipeline builds; retry lookup */
++   bool stz_pipeline_retry;
+    bool mesh_dirty;
+ 
+    bool shobj_draw : 1; //using shader objects for draw

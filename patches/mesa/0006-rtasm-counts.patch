@@ -1,0 +1,34 @@
+--- a/src/gallium/auxiliary/rtasm/rtasm_execmem.c
++++ b/src/gallium/auxiliary/rtasm/rtasm_execmem.c
+@@ -129,6 +129,10 @@
+ #elif DETECT_OS_WINDOWS
+ 
+ 
++/* Diagnostic build only. Count successful Gallium calls, never addresses. */
++volatile LONG stz_rtasm_allocs;
++volatile LONG stz_rtasm_frees;
++
+ /*
+  * Avoid Data Execution Prevention.
+  */
+@@ -136,14 +140,18 @@
+ void *
+ rtasm_exec_malloc(size_t size)
+ {
+-   return VirtualAlloc(NULL, size, MEM_COMMIT, PAGE_EXECUTE_READWRITE);
++   void *ptr = VirtualAlloc(NULL, size, MEM_COMMIT, PAGE_EXECUTE_READWRITE);
++   if (ptr)
++      InterlockedIncrement(&stz_rtasm_allocs);
++   return ptr;
+ }
+ 
+ 
+ void
+ rtasm_exec_free(void *addr)
+ {
+-   VirtualFree(addr, 0, MEM_RELEASE);
++   if (VirtualFree(addr, 0, MEM_RELEASE))
++      InterlockedIncrement(&stz_rtasm_frees);
+ }
+ 
+ 

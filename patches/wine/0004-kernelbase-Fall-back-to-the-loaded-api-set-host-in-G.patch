@@ -1,0 +1,99 @@
+From 29b3003dccc9c996f18c268f64d8a3739a72951a Mon Sep 17 00:00:00 2001
+From: stalzone-on-mac <stalzone@localhost>
+Date: Sat, 12 Dec 2026 16:46:31 +0100
+Subject: [PATCH] kernelbase: Fall back to the loaded api set host in
+ GetModuleHandleExW.
+
+In this Wine version LdrGetDllHandleEx resolves an api set name (e.g.
+api-ms-win-crt-heap-l1-1-0.dll) to the host's path in the system
+directory and looks for a module loaded from that exact path. If the host
+(ucrtbase.dll) was loaded from the application directory, which happens
+when an app ships its own UCRT next to the exe, GetModuleHandle fails and
+the app reports "procedure entry point free could not be located in
+api-ms-win-crt-heap-l1-1-0.dll". Windows matches the host by base name.
+
+Done in kernelbase (not ntdll) so the module stays compatible with the
+prebuilt ntdll.so. Against CrossOver 24.0.7 open-source Wine.
+---
+ dlls/kernelbase/loader.c | 58 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 58 insertions(+)
+
+diff --git a/dlls/kernelbase/loader.c b/dlls/kernelbase/loader.c
+index 59b9159..118ce10 100644
+--- a/dlls/kernelbase/loader.c
++++ b/dlls/kernelbase/loader.c
+@@ -370,6 +370,55 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetModuleHandleExA( DWORD flags, LPCSTR name, HMOD
+ }
+ 
+ 
++
++/* stalzone-on-mac: api set fallback for GetModuleHandle.
++ * If an api set name (api-ms-*, ext-ms-*) is not found by LdrGetDllHandleEx (which, in this Wine
++ * version, looks the resolved host up by its system directory path), look up the host DLL by
++ * base name among the loaded modules, as Windows does. Needed when the host (e.g. ucrtbase.dll)
++ * was loaded from the application directory. */
++static NTSTATUS apiset_host_name( const WCHAR *name, WCHAR *host, ULONG host_len )
++{
++    const API_SET_NAMESPACE *map = NtCurrentTeb()->Peb->ApiSetMap;
++    const API_SET_NAMESPACE_ENTRY *entry = NULL;
++    const API_SET_HASH_ENTRY *hash_entry;
++    const API_SET_VALUE_ENTRY *value;
++    ULONG hash, i, hash_len, len = lstrlenW( name );
++    int min, max;
++
++    if (!map || len <= 4) return STATUS_DLL_NOT_FOUND;
++    if (wcsnicmp( name, L"api-", 4 ) && wcsnicmp( name, L"ext-", 4 )) return STATUS_DLL_NOT_FOUND;
++    for (i = hash_len = 0; i < len; i++)
++    {
++        if (name[i] == '.') break;
++        if (name[i] == '-') hash_len = i;
++    }
++    for (i = hash = 0; i < hash_len; i++)
++        hash = hash * map->HashFactor + ((name[i] >= 'A' && name[i] <= 'Z') ? name[i] + 32 : name[i]);
++    hash_entry = (const API_SET_HASH_ENTRY *)((const char *)map + map->HashOffset);
++    min = 0;
++    max = map->Count - 1;
++    while (min <= max)
++    {
++        int pos = (min + max) / 2;
++        if (hash_entry[pos].Hash < hash) min = pos + 1;
++        else if (hash_entry[pos].Hash > hash) max = pos - 1;
++        else
++        {
++            entry = (const API_SET_NAMESPACE_ENTRY *)((const char *)map + map->EntryOffset) + hash_entry[pos].Index;
++            if (entry->HashedLength != hash_len * sizeof(WCHAR) ||
++                wcsnicmp( (const WCHAR *)((const char *)map + entry->NameOffset), name, hash_len ))
++                entry = NULL;
++            break;
++        }
++    }
++    if (!entry || !entry->ValueCount) return STATUS_DLL_NOT_FOUND;
++    value = (const API_SET_VALUE_ENTRY *)((const char *)map + entry->ValueOffset);
++    if (!value->ValueOffset || value->ValueLength / sizeof(WCHAR) >= host_len) return STATUS_DLL_NOT_FOUND;
++    memcpy( host, (const char *)map + value->ValueOffset, value->ValueLength );
++    host[value->ValueLength / sizeof(WCHAR)] = 0;
++    return STATUS_SUCCESS;
++}
++
+ /***********************************************************************
+  *	GetModuleHandleExW   (kernelbase.@)
+  */
+@@ -407,6 +456,15 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetModuleHandleExW( DWORD flags, LPCWSTR name, HMO
+ 
+         RtlInitUnicodeString( &wstr, name );
+         status = LdrGetDllHandleEx( ldr_flags, NULL, NULL, &wstr, &ret );
++        if (status == STATUS_DLL_NOT_FOUND)
++        {
++            WCHAR host[MAX_PATH];
++            if (!apiset_host_name( name, host, ARRAY_SIZE(host) ))
++            {
++                RtlInitUnicodeString( &wstr, host );
++                status = LdrGetDllHandleEx( ldr_flags, NULL, NULL, &wstr, &ret );
++            }
++        }
+     }
+     else
+     {
+-- 
+2.39.5 (Apple Git-154)
+
